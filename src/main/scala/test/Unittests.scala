@@ -16,6 +16,7 @@ import scala.util.Random
 import testchipip.iceblk._
 import testchipip.serdes._
 import testchipip.soc._
+import testchipip.spi._
 import testchipip.util._
 import testchipip.tsi._
 import testchipip.ctc._
@@ -956,6 +957,127 @@ class OffchipRouterTestWrapper(nChips: Int, nPorts: Int, reqsPerChip: Int = 4, t
   io.finished := test.io.finished
 }
 
+// Sends SPI TSI frames of up to maxBytes, each one of these rows: whether it is a write, its number of
+// words, and for a frame that has to stay silent the number of bytes after which CSn rises
+class SPITSITestDriver(maxBytes: Int) extends Module {
+  val io = IO(new Bundle {
+    val start = Input(Bool())
+    val finished = Output(Bool())
+    val dropped = Input(Bool())
+    val reset_port = Output(Bool())
+    val spi = Flipped(new SPISubordinateIO)
+  })
+
+  val max = maxBytes / 4
+  val good = Seq((true, 1), (false, 1), (true, max), (false, max), (true, 1), (false, 1)).map { case (w, n) => (w, BigInt(n), 0) }
+  // A write cut off in its data, a read cut off when its reply is ready, and four frames that are too long, the second more than the buffers hold
+  val bad = Seq[(Boolean, BigInt, Int)]((true, max, 40), (false, 1, 21), (true, max + 1, 512), (true, 2 * max, 512), (false, max + 1, 512), (false, (BigInt(1) << 32) + 1, 512))
+  // After each bad frame the port is silent, and after a reset the memory still holds what the good ones wrote
+  val frames = good ++ bad.flatMap(f => Seq(f, (false, BigInt(1), 512), (false, BigInt(max), 0)))
+
+  val headerBytes = 20
+  val (s_idle :: s_send :: s_wait :: s_reply :: s_pause :: s_gap :: s_done :: Nil) = Enum(7)
+  val state = RegInit(s_idle)
+  val sck = RegInit(false.B)
+  val count = RegInit(0.U(16.W)) // byte of the request or the reply
+  val bit = RegInit(0.U(3.W))
+  val rx = Reg(UInt(7.W))
+  val timer = RegInit(0.U(11.W))
+  val frame = RegInit(0.U(log2Ceil(frames.size + 1).W))
+
+  val write = VecInit(frames.map(_._1.B))(frame)
+  val words = VecInit(frames.map(_._2.U(64.W)))(frame)
+  val stops = VecInit(frames.map(_._3.U(16.W)) :+ 0.U)
+  val stop = stops(frame)
+  val silent = stop =/= 0.U
+  // A write that is cut off may reach the memory in part, so it has its own 8 KiB
+  val addr = WireInit(UInt(32.W), Cat(Mux(write && stop === 40.U, 3.U(2.W), Mux(words === 1.U, 1.U, 2.U)), 4.U(13.W)))
+  val size = (words << 2)(15, 0)
+  val header = Cat(words - 1.U, 0.U(32.W), addr, 0.U(31.W), write)
+  // Every word of data depends on its address
+  def data(byte: UInt): UInt = ((((addr + byte) >> 2) * 0x9e3779b1L.U)(31, 0) >> Cat(byte(1, 0), 0.U(3.W)))(7, 0)
+
+  val dataByte = data(Mux(state === s_reply, count, count - headerBytes.U)) ^ Fill(8, silent)
+  val txByte = Mux(count < headerBytes.U, (header >> Cat(count, 0.U(3.W)))(7, 0), dataByte)
+  val rxByte = Cat(rx, io.spi.miso)
+  val sending = state === s_send
+  val active = sending || state === s_wait || state === s_reply
+
+  io.finished := state === s_done
+  // CSn is high for the 12 clocks that the README asks for, between frames and after a reset
+  val resets = silent && stops(frame + 1.U) === 0.U
+  io.reset_port := state === s_gap && resets && timer > 11.U && timer < 17.U
+  io.spi.sck := sck
+  io.spi.csn := RegNext(!active && state =/= s_pause, true.B)
+  io.spi.mosi := sending && txByte(7.U - bit)
+
+  when (state === s_idle && io.start) { state := s_send }
+  when (active && !io.spi.csn) { sck := !sck }
+  when (active && sck) {
+    bit := bit + 1.U
+    rx := rxByte
+    when (bit === 7.U) {
+      count := count + 1.U
+      when (sending && count === headerBytes.U + Mux(write, size, 0.U) - 1.U) { state := s_wait }
+      when (state === s_reply) {
+        assert(rxByte === dataByte, "SPITSITest: Data does not match")
+        when (count === size - 1.U) { state := s_gap }
+      }.otherwise {
+        assert(rxByte === 0.U || (state === s_wait && !silent && rxByte === 0x88.U), "SPITSITest: Bad reply")
+        when (rxByte === 0x88.U) {
+          count := 0.U
+          state := Mux(write, s_gap, s_reply)
+        }
+        when (count + 1.U === stop) { state := s_pause }
+      }
+    }
+  }
+  when (state === s_pause || state === s_gap) { timer := timer + 1.U }
+  when (state === s_pause && timer.andR) { state := s_gap }
+  when (state === s_gap) {
+    count := 0.U
+    when (timer === 11.U) { assert(io.dropped === silent, "SPITSITest: Wrong dropped") }
+    when (timer === Mux(resets, 27.U, 11.U)) {
+      timer := 0.U
+      frame := frame + 1.U
+      state := Mux(frame === (frames.size - 1).U, s_done, s_send)
+    }
+  }
+}
+
+class SPITSITest(maxBytes: Int)(implicit p: Parameters) extends LazyModule {
+  val tsi2tl = LazyModule(new TSIToTileLink)
+  val testram = LazyModule(new TLTestRAM(
+    address = AddressSet(0x0, 0xffff),
+    beatBytes = 8))
+
+  // The memory is slower than SPI, so replies are only right if they are buffered
+  testram.node := TLBuffer() := TLDelayer(0.99) := tsi2tl.node
+
+  lazy val module = new Impl
+  class Impl extends LazyModuleImp(this) {
+    val io = IO(new Bundle {
+      val spi = new SPISubordinateIO
+      val dropped = Output(Bool())
+    })
+    val spi_to_serial = Module(new SPIToSerial(nEntries = 64, maxBytes))
+    val width_adapter = Module(new SerialWidthAdapter(8, TSI.WIDTH))
+    tsi2tl.module.io.tsi.flipConnect(width_adapter.io.wide)
+    width_adapter.io.narrow.flipConnect(spi_to_serial.io.serial)
+    spi_to_serial.io.spi <> io.spi
+    io.dropped := spi_to_serial.io.dropped
+  }
+}
+
+class SPITSITestWrapper(maxBytes: Int = 256, timeout: Int = 1000000)(implicit p: Parameters) extends UnitTest(timeout) {
+  val driver = Module(new SPITSITestDriver(maxBytes))
+  val test = withReset(reset.asBool || driver.io.reset_port) { Module(LazyModule(new SPITSITest(maxBytes)).module) }
+  test.io.spi <> driver.io.spi
+  driver.io.dropped := test.io.dropped
+  driver.io.start := io.start
+  io.finished := driver.io.finished
+}
+
 object TestChipUnitTests {
   def apply(implicit p: Parameters): Seq[UnitTest] =
     Seq(
@@ -969,6 +1091,7 @@ object TestChipUnitTests {
       Module(new TLRingNetworkTestWrapper),
       Module(new TLCTCTestWrapper(CreditedSourceSyncSerialPhyParams(flitWidth = 32, phitWidth = 4), 20000)),
       Module(new OffchipRouterTestWrapper(nChips = 4, nPorts = 2)),
-      Module(new OffchipRouterTestWrapper(nChips = 8, nPorts = 3, reqsPerChip = 8))
+      Module(new OffchipRouterTestWrapper(nChips = 8, nPorts = 3, reqsPerChip = 8)),
+      Module(new SPITSITestWrapper)
     )
 }
