@@ -59,7 +59,7 @@ class SPIRx extends Module {
   }
 }
 
-class SPIToSerial(nEntries: Int) extends Module {
+class SPIToSerial(nEntries: Int, maxBytes: Int = 4096) extends Module {
   val io = IO(new Bundle {
     val spi = new SPISubordinateIO
     val serial = new SerialIO(8)
@@ -87,25 +87,58 @@ class SPIToSerial(nEntries: Int) extends Module {
   val dropped = RegInit(false.B)
   io.dropped := dropped
   
-  // Tx State Machine
-  val s_tx_idle :: s_tx_transmit :: Nil = Enum(2)
-  val tx_state = RegInit(s_tx_idle)
+  // SPI has no flow control, so whole frames are buffered, 8-bit SPI bytes of 32-bit TSI words with
+  // up to maxBytes of data. A longer frame is refused before its header is passed on in full, so it
+  // raises dropped and gets no reply. The start pattern goes out once a read's reply is in rspBuf,
+  // or once a write's data is handed on, which memory may not have acknowledged yet. After a refusal,
+  // or if CSn rises or reset comes in the middle of a frame, the FPGA must be programmed again.
+  val rxBuf = Module(new Queue(UInt(8.W), maxBytes + 20))
+  val rspBuf = Module(new Queue(UInt(8.W), maxBytes))
+  rspBuf.io.enq <> io.serial.in
 
-  when (tx_state === s_tx_idle) {
-    txq.io.enq.bits := 0x88.U //Magic TX Start Pattern
-    io.serial.in.ready := false.B //We don't transmit TSI's bits until we've sent the start pattern
-    when (io.serial.in.valid) {
-        txq.io.enq.valid := true.B
-        tx_state := s_tx_transmit
+  val hdrBytes = RegInit(0.U(5.W))
+  val len = Reg(UInt(64.W)) // the last 8 header bytes
+  val left = RegInit(0.U(35.W)) // write data to forward or reply bytes to collect
+  val busy = RegInit(false.B)
+  val nextLen = Cat(rxBuf.io.deq.bits, len(63, 8))
+  val tooLong = hdrBytes === 19.U && nextLen >= (maxBytes / 4).U
+  io.serial.out.valid := rxBuf.io.deq.valid && !tooLong
+  io.serial.out.bits := rxBuf.io.deq.bits
+  rxBuf.io.deq.ready := io.serial.out.ready && !tooLong
+  when (rxBuf.io.deq.valid && tooLong) { dropped := true.B }
+  when (io.serial.out.fire) {
+    when (hdrBytes =/= 20.U) {
+      hdrBytes := hdrBytes + 1.U
+      len := nextLen
+      when (hdrBytes === 19.U) { left := (nextLen +& 1.U) << 2; busy := true.B }
     }.otherwise {
-        txq.io.enq.valid := false.B
+      left := left - 1.U
     }
-  }.otherwise { // Once we've sent the magic packet, just shift out the TSI packets as normal
-    txq.io.enq <> io.serial.in
   }
+  when (io.serial.in.fire) { left := left - 1.U }
 
-  when (io.spi.csn) {
-    tx_state := s_tx_idle
+  val s_tx_idle :: s_tx_start :: s_tx_reply :: Nil = Enum(3)
+  val tx_state = RegInit(s_tx_idle)
+  txq.io.enq.valid := false.B
+  txq.io.enq.bits := rspBuf.io.deq.bits
+  rspBuf.io.deq.ready := false.B
+  switch (tx_state) {
+    is (s_tx_idle) {
+      when (busy && left === 0.U) {
+        tx_state := s_tx_start
+        busy := false.B
+        hdrBytes := 0.U
+      }
+    }
+    is (s_tx_start) {
+      txq.io.enq.valid := true.B
+      txq.io.enq.bits := 0x88.U // Magic TX Start Pattern
+      when (txq.io.enq.ready) { tx_state := s_tx_reply }
+    }
+    is (s_tx_reply) {
+      txq.io.enq <> rspBuf.io.deq
+      when (left === 0.U && !rspBuf.io.deq.valid) { tx_state := s_tx_idle }
+    }
   }
 
   withClockAndReset(txclk, spi_rst) {
@@ -117,7 +150,7 @@ class SPIToSerial(nEntries: Int) extends Module {
 
   withClockAndReset(rxclk, spi_rst) {
     val rxm = Module(new SPIRx)
-    io.serial.out <> rxq.io.deq
+    rxBuf.io.enq <> rxq.io.deq
     rxq.io.enq <> rxm.io.rx_dat
 
     // RX State Machine
