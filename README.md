@@ -43,12 +43,28 @@ BAR projects generally use these components with [chipyard](https://chipyard.rea
 
 ## ``testchipip.spi``
 * ``SimSPIFlashModel``: Simulation model for SPI flash memory
+* ``SPIToSerial``: Converts SPI to a chip's serial interface, with the protocol under [TSI over SPI](#tsi-over-spi)
 
 ## ``testchipip.tsi``
 * ``TSIToTileLink``: Converts a TSI master to a TileLink master
 * ``SimTSI``: Simulation model for interacting with a TSI interface
 * ``TSIHarness``: Utilities for attaching TSI-simulation devices to a TestHarness
 * ``PeripheryUARTTSI``: Attaches a TSI-over-UART interface to a bringup FPGA or chip
+* ``PeripherySPITSI``: Attaches a TSI-over-SPI interface to a bringup FPGA or chip
+
+### TSI over SPI
+The port is an SPI subordinate in mode 0, most significant bit first. Each frame is one TSI command. The host lowers CSn, sends the frame, and raises CSn only after it has the whole reply. SCK may be as fast as the bus clock, and CSn has to stay high for at least 12 bus clocks between frames.
+
+| Bytes | Content, least significant byte first |
+| --- | --- |
+| 0 to 3 | 0 for a read, 1 for a write |
+| 4 to 11 | Address, a multiple of 4 |
+| 12 to 19 | LEN, the number of 32-bit words minus one, at most 1023 (4 KiB) |
+| 20 and up | The data of a write |
+
+The port answers with zero bytes until it sends 0x88. After a read, the data follows the 0x88. After a write, 0x88 means that all of the data was handed on, not that memory has acknowledged it.
+
+A frame that is too long, or that CSn cuts off before the reply is out, gets no answer, and neither does any later one until the bus is reset while CSn is high. The part of a write that came before the cut may be in memory.
 
 ## ``testchipip.uart``
 * ``UARTToSerial``: Converts UART to a chip's serial interface
