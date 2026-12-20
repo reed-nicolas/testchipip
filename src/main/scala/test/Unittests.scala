@@ -16,6 +16,7 @@ import scala.util.Random
 import testchipip.iceblk._
 import testchipip.serdes._
 import testchipip.soc._
+import testchipip.spi._
 import testchipip.util._
 import testchipip.tsi._
 import testchipip.ctc._
@@ -956,6 +957,100 @@ class OffchipRouterTestWrapper(nChips: Int, nPorts: Int, reqsPerChip: Int = 4, t
   io.finished := test.io.finished
 }
 
+// Writes and reads back each size (in bytes) in its own 8 KiB of memory, one SPI TSI frame each,
+// and then sends a read that is one word too long
+class SPITSITestDriver(sizes: Seq[Int]) extends Module {
+  val io = IO(new Bundle {
+    val start = Input(Bool())
+    val tooLong = Output(Bool())
+    val spi = Flipped(new SPISubordinateIO)
+  })
+
+  val headerBytes = 20
+  val (s_idle :: s_send :: s_wait :: s_reply :: s_gap :: Nil) = Enum(5)
+  val state = RegInit(s_idle)
+  val sck = RegInit(false.B)
+  val count = RegInit(0.U(16.W)) // byte of the request or the reply
+  val bit = RegInit(0.U(3.W))
+  val rx = Reg(UInt(7.W))
+  val (frame, _) = Counter(state === s_gap, 2 * sizes.size + 1)
+  io.tooLong := frame === (2 * sizes.size).U
+
+  val write = !frame(0) && !io.tooLong
+  val addr = WireInit(UInt(32.W), Cat(frame >> 1, 4.U(13.W)))
+  val size = VecInit((sizes :+ 4100).map(_.U(16.W)))(frame >> 1)
+  val header = Cat(0.U(32.W), (size >> 2) - 1.U(32.W), 0.U(32.W), addr, 0.U(31.W), write)
+  // Every word of data depends on its address
+  def data(byte: UInt): UInt = ((((addr + byte) >> 2) * 0x9e3779b1L.U)(31, 0) >> Cat(byte(1, 0), 0.U(3.W)))(7, 0)
+
+  val dataByte = data(Mux(state === s_reply, count, count - headerBytes.U))
+  val txByte = Mux(count < headerBytes.U, (header >> Cat(count, 0.U(3.W)))(7, 0), dataByte)
+  val rxByte = Cat(rx, io.spi.miso)
+  val sending = state === s_send
+  val active = sending || state === s_wait || state === s_reply
+
+  io.spi.sck := sck
+  io.spi.csn := RegNext(!active, true.B)
+  io.spi.mosi := sending && txByte(7.U - bit)
+
+  when (state === s_idle && io.start) { state := s_send }
+  when (active && !io.spi.csn) { sck := !sck }
+  when (active && sck) {
+    bit := bit + 1.U
+    rx := rxByte
+    when (bit === 7.U) {
+      count := count + 1.U
+      when (sending && count === headerBytes.U + Mux(write, size, 0.U) - 1.U) { state := s_wait }
+      when (state === s_wait) {
+        assert(rxByte === 0.U || rxByte === 0x88.U, "SPITSITest: Bad start pattern")
+        when (rxByte === 0x88.U) {
+          count := 0.U
+          state := Mux(write, s_gap, s_reply)
+        }
+      }
+      when (state === s_reply) {
+        assert(rxByte === dataByte, "SPITSITest: Data does not match")
+        when (count === size - 1.U) { state := s_gap }
+      }
+    }
+  }
+  when (state === s_gap) {
+    count := 0.U
+    state := s_send
+  }
+}
+
+class SPITSITest(sizes: Seq[Int])(implicit p: Parameters) extends LazyModule {
+  val tsi2tl = LazyModule(new TSIToTileLink)
+  val testram = LazyModule(new TLTestRAM(
+    address = AddressSet(0x0, 0xffff),
+    beatBytes = 8))
+
+  // The memory is slower than SPI, so replies are only right if they are buffered
+  testram.node := TLBuffer() := TLDelayer(0.99) := tsi2tl.node
+
+  lazy val module = new Impl
+  class Impl extends LazyModuleImp(this) with HasUnitTestIO {
+    val io = IO(new Bundle with UnitTestIO)
+    val driver = Module(new SPITSITestDriver(sizes))
+    val spi_to_serial = Module(new SPIToSerial(nEntries = 64))
+    val width_adapter = Module(new SerialWidthAdapter(8, TSI.WIDTH))
+    tsi2tl.module.io.tsi.flipConnect(width_adapter.io.wide)
+    width_adapter.io.narrow.flipConnect(spi_to_serial.io.serial)
+    spi_to_serial.io.spi <> driver.io.spi
+    driver.io.start := io.start
+    // Only the frame that is too long may raise dropped, and it has to
+    io.finished := spi_to_serial.io.dropped
+    assert(!spi_to_serial.io.dropped || driver.io.tooLong, "SPITSITest: Dropped a byte")
+  }
+}
+
+class SPITSITestWrapper(sizes: Seq[Int], timeout: Int = 1000000)(implicit p: Parameters) extends UnitTest(timeout) {
+  val test = Module(LazyModule(new SPITSITest(sizes)).module)
+  test.io.start := io.start
+  io.finished := test.io.finished
+}
+
 object TestChipUnitTests {
   def apply(implicit p: Parameters): Seq[UnitTest] =
     Seq(
@@ -969,6 +1064,8 @@ object TestChipUnitTests {
       Module(new TLRingNetworkTestWrapper),
       Module(new TLCTCTestWrapper(CreditedSourceSyncSerialPhyParams(flitWidth = 32, phitWidth = 4), 20000)),
       Module(new OffchipRouterTestWrapper(nChips = 4, nPorts = 2)),
-      Module(new OffchipRouterTestWrapper(nChips = 8, nPorts = 3, reqsPerChip = 8))
+      Module(new OffchipRouterTestWrapper(nChips = 8, nPorts = 3, reqsPerChip = 8)),
+      // One word, a full buffer, and one word right after it
+      Module(new SPITSITestWrapper(Seq(4, 4096, 4)))
     )
 }
